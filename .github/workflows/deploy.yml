@@ -69,7 +69,25 @@ jobs:
 
       - name: Roll back on failure
         if: failure() && steps.smoke.outcome == 'failure' && steps.previous.outputs.url != ''
-        run: npx vercel rollback "${{ steps.previous.outputs.url }}" --yes --token "$VERCEL_TOKEN"
+        env:
+          PREVIOUS_URL: ${{ steps.previous.outputs.url }}
+        run: |
+          if [[ ! "$PREVIOUS_URL" =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*\.vercel\.app$ ]]; then
+            echo "::warning::Skipping rollback: previous deployment URL is invalid."
+            exit 0
+          fi
+          status=$(curl -sS -o /dev/null -w '%{http_code}' \
+            -H "Authorization: Bearer $VERCEL_TOKEN" \
+            "https://api.vercel.com/v13/deployments/$PREVIOUS_URL?teamId=$VERCEL_TEAM_ID")
+          if [[ "$status" == "404" ]]; then
+            echo "::warning::Skipping rollback: previous deployment was not found."
+            exit 0
+          fi
+          if [[ "$status" != "200" ]]; then
+            echo "::error::Could not verify previous deployment (HTTP $status)."
+            exit 1
+          fi
+          npx vercel rollback "$PREVIOUS_URL" --yes --token "$VERCEL_TOKEN"
 
       - name: Notify Telegram
         if: always()

@@ -7,6 +7,7 @@ import { createReplicatePrediction, replicateOutputUrl } from '../../_lib/replic
 import { uploadFacebookVideo, fetchVideoBytes } from '../../_lib/meta-video-ads';
 import { getPageToken } from '../../_lib/meta-pages';
 import { GRAPH } from '../../_lib/meta-graph';
+import { toAbsoluteMediaUrl } from '../../_lib/meta-media-rules';
 
 export const dynamic = 'force-dynamic';
 export const maxDuration = 300; // 5 minutes for Replicate video generation + Facebook upload
@@ -93,8 +94,15 @@ export async function GET(request: Request) {
 
       // POST image to Facebook using Graph API: POST /{page_id}/photos
       const graphUrl = `${GRAPH}/${fbPageId}/photos`;
+      const imageUrl = toAbsoluteMediaUrl(
+        imageAsset.url.split('/').map(encodeURIComponent).join('/'),
+        'https://jacketsandmore.com',
+      );
+      if (!imageUrl) {
+        throw new Error('Invalid image URL for Facebook publishing');
+      }
       const postPayload = {
-        url: `${process.env.VERCEL_URL || 'https://jacket-ai.vercel.app'}${imageAsset.url}`,
+        url: imageUrl,
         caption: fullCaption,
       };
 
@@ -120,7 +128,7 @@ export async function GET(request: Request) {
     } else {
       // VIDEO PATH: Generate video via Replicate and publish to Facebook
       
-      const replicateToken = process.env.REPLICATE_API_TOKEN;
+      const replicateToken = process.env.REPLICATE_API_TOKEN || process.env.REPLICATE_API_KEY;
       const fbPageId = '358075757386300';
       
       let fbPageToken: string | undefined;
@@ -131,7 +139,7 @@ export async function GET(request: Request) {
       }
 
       if (!replicateToken) {
-        throw new Error('REPLICATE_API_TOKEN not configured');
+        throw new Error('REPLICATE_API_TOKEN or REPLICATE_API_KEY not configured');
       }
       if (!fbPageToken) {
         throw new Error(`Facebook Page ${fbPageId} token not configured`);
@@ -154,7 +162,8 @@ export async function GET(request: Request) {
       const prediction = await createReplicatePrediction(
         model,
         { prompt: videoPrompt, duration_seconds: 30 },
-        `${process.env.VERCEL_URL || 'https://jacket-ai.vercel.app'}/api/webhooks/replicate`
+        `${process.env.VERCEL_URL || 'https://jacket-ai.vercel.app'}/api/webhooks/replicate`,
+        replicateToken,
       );
 
       // Step 4: Poll for video completion

@@ -41,8 +41,7 @@ export class ReplicateBillingError extends Error {
   }
 }
 
-export async function createReplicatePrediction(model: string, input: Record<string, unknown>, webhookUrl: string): Promise<ReplicatePrediction> {
-  const token = process.env.REPLICATE_API_KEY;
+export async function createReplicatePrediction(model: string, input: Record<string, unknown>, webhookUrl: string, token = process.env.REPLICATE_API_KEY): Promise<ReplicatePrediction> {
   if (!token) throw new Error('REPLICATE_API_KEY is not configured');
   const response = await fetch(`${API}/models/${model}/predictions`, {
     method: 'POST',
