@@ -1,9 +1,14 @@
 // Giveaway photo analysis rules. Pure logic, no I/O.
 // The vision model only suggests a catalog category. It never sets a price: prices come from the official tiers.
 import type { GiveawayCatalogCategory } from './giveaway-quote.ts';
+import { z } from 'zod';
 
 export const GIVEAWAY_PHOTO_MAX_CHARS = 300_000;
 export const GIVEAWAY_VISION_MIN_CONFIDENCE = 0.7;
+const giveawayVisionResponseSchema = z.object({
+  category: z.string().min(1).max(80),
+  confidence: z.number().finite().min(0).max(1),
+}).strict();
 
 export type GiveawayVerdict =
   | { status: 'suggested'; category: string; label: string; confidence: number }
@@ -29,15 +34,15 @@ export function buildGiveawayVisionPrompt(catalog: GiveawayCatalogCategory[]): s
 export function parseGiveawayVerdict(text: string, catalog: GiveawayCatalogCategory[]): GiveawayVerdict {
   const json = text.match(/\{[\s\S]*\}/)?.[0];
   if (!json) return { status: 'needs_sales_confirmation', reason: 'The photo could not be matched to a giveaway category.' };
-  let parsed: { category?: unknown; confidence?: unknown };
+  let parsed: z.infer<typeof giveawayVisionResponseSchema>;
   try {
-    parsed = JSON.parse(json);
+    parsed = giveawayVisionResponseSchema.parse(JSON.parse(json));
   } catch {
     return { status: 'needs_sales_confirmation', reason: 'The photo could not be matched to a giveaway category.' };
   }
-  const confidence = Number(parsed.confidence);
-  const match = typeof parsed.category === 'string' ? catalog.find((c) => c.key === parsed.category) : undefined;
-  if (!match || !Number.isFinite(confidence) || confidence < GIVEAWAY_VISION_MIN_CONFIDENCE) {
+  const confidence = parsed.confidence;
+  const match = catalog.find((c) => c.key === parsed.category);
+  if (!match || confidence < GIVEAWAY_VISION_MIN_CONFIDENCE) {
     return { status: 'needs_sales_confirmation', reason: 'The photo could not be matched to a giveaway category.' };
   }
   return { status: 'suggested', category: match.key, label: match.label, confidence };

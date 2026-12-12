@@ -6,17 +6,17 @@ import { CRON_JOBS, cronRisk, evaluateGuard, sanitizePageKey, type CronJob } fro
 import { runCronJob } from './ceo-exec';
 import { listPageBrands } from './page-brands';
 import { updateContact } from './crm';
-import { advanceOrder, confirmDeposit, createOrder } from './order-lifecycle';
-import { DEFAULT_ORDER_STAGE, DEPOSIT_RECEIVED } from './order-stages';
+import { DEFAULT_ORDER_STAGE } from './order-stages';
 import { findOrdersByRef, resolveStageInput } from './client-pulse';
 import { getSupabaseAdmin } from './integrations';
+import { isSystemAutomationPaused } from './automation-control';
 
 // Action tools for the CEO bot. Each one goes through guarded(): kill switch, daily action budget, injection screen, audit log.
 // Money, public publishing, deletion and code changes are never executed here: they become a one-tap Telegram approval.
 
 async function guarded<T>(name: string, input: unknown, run: () => Promise<T>): Promise<T | { blocked: string }> {
   const supabase = getSupabaseAdmin();
-  const killSwitch = (await getSetting('kill_switch', 'off')) === 'on';
+  const killSwitch = isSystemAutomationPaused() || (await getSetting('kill_switch', 'off')) === 'on';
   const dailyCap = Number(process.env.CEO_DAILY_ACTION_CAP || 200);
   let actionsToday = 0;
   if (supabase) {
@@ -123,26 +123,24 @@ export function buildActionTools() {
         deliveryAddress: z.string().max(300).optional(),
       }),
       execute: async (input) => guarded('create_order', input, async () => {
-        const result = await createOrder({
-          clientName: input.clientName,
-          projectName: input.projectName || null,
-          quantity: input.quantity ?? null,
-          totalAmount: input.totalAmount ?? 0,
-          contactPhone: input.contactPhone || null,
-          deliveryAddress: input.deliveryAddress || null,
+        const targetStage = input.stage ? resolveStageInput(input.stage) : DEFAULT_ORDER_STAGE;
+        if (!targetStage) return { error: `Unknown stage "${input.stage}"` };
+        const approval = await createApproval({
+          kind: 'create-order',
+          summary: `Create order for ${input.clientName}: ${input.projectName || 'details not supplied'}, quantity ${input.quantity ?? 'unspecified'}, total ₱${input.totalAmount ?? 0}, initial stage ${targetStage}.`,
+          action: {
+            type: 'create_order',
+            clientName: input.clientName,
+            projectName: input.projectName || null,
+            quantity: input.quantity ?? null,
+            totalAmount: input.totalAmount ?? 0,
+            contactPhone: input.contactPhone || null,
+            deliveryAddress: input.deliveryAddress || null,
+            targetStage,
+          },
         });
-        if (!result.order) return { error: result.error };
-        const order = result.order;
-        // If the CEO said the client is already past deposit, move it there right away.
-        const targetStage = input.stage ? resolveStageInput(input.stage) : null;
-        let finalStage = order.stage;
-        if (targetStage && targetStage !== DEFAULT_ORDER_STAGE) {
-          const moved = targetStage === DEPOSIT_RECEIVED
-            ? await confirmDeposit(order.id, null)
-            : await advanceOrder(order.id, targetStage, 'via CEO Telegram (initial stage)');
-          if (moved.ok) finalStage = targetStage === DEPOSIT_RECEIVED ? 'S06_SIZING' : targetStage;
-        }
-        return { created: true, order_number: order.order_number, client: order.client_name, stage: finalStage, deposit_needed: order.deposit_amount };
+        if (!approval.id || approval.error) return { error: approval.error || 'Could not create order approval' };
+        return { status: 'awaiting_ceo_approval', approval_id: approval.id };
       }),
     }),
 
@@ -160,11 +158,20 @@ export function buildActionTools() {
         if (!matches.length) return { error: `No open order matches "${input.ref}".` };
         if (matches.length > 1) return { error: `Multiple matches for "${input.ref}": ${matches.map((o) => `${o.order_number} (${o.client_name || o.project_name}, ${o.stage})`).join('; ')}. Ask the CEO which one or use the ORD-number.` };
         const order = matches[0];
-        const result = stage === DEPOSIT_RECEIVED
-          ? await confirmDeposit(order.id, null)
-          : await advanceOrder(order.id, stage, (input.note || 'via CEO Telegram').slice(0, 300));
-        if (!result.ok) return { error: `${order.order_number}: ${result.error}` };
-        return { updated: true, order_number: order.order_number, client: order.client_name || order.project_name, from: order.stage, to: stage === DEPOSIT_RECEIVED ? 'S06_SIZING' : stage };
+        const approval = await createApproval({
+          kind: 'update-order-stage',
+          summary: `Move ${order.order_number} (${order.client_name || order.project_name}) from ${order.stage} to ${stage}. Note: ${(input.note || 'via CEO Telegram').slice(0, 300)}`,
+          action: {
+            type: 'update_order_stage',
+            orderId: order.id,
+            orderNumber: order.order_number,
+            expectedStage: order.stage,
+            targetStage: stage,
+            note: (input.note || 'via CEO Telegram').slice(0, 300),
+          },
+        });
+        if (!approval.id || approval.error) return { error: approval.error || 'Could not create order-stage approval' };
+        return { status: 'awaiting_ceo_approval', approval_id: approval.id, order_number: order.order_number };
       }),
     }),
 

@@ -1,10 +1,12 @@
 ﻿import { createAnthropic } from '@ai-sdk/anthropic';
 import { createGoogleGenerativeAI } from '@ai-sdk/google';
 import { generateText, isStepCount } from 'ai';
+import { createHash } from 'node:crypto';
 
-import { type Channel, type CrmContact, addHours, getRecentMessages, logMessage, scoreMessage, updateContact, upsertContact } from './crm';
-import { publicBaseUrl, sendChannelMessage } from './channels';
+import { type Channel, type CrmContact, getRecentMessages, logMessage, scoreMessage, updateContact, upsertContact } from './crm';
+import { publicBaseUrl } from './channels';
 import { createApproval, isShadowMode } from './ceo-control';
+import { isSystemAutomationPaused } from './automation-control';
 import { escapeTelegramHtml, getSupabaseAdmin, isManilaDaytime, recordLead, reportCriticalError, sendTelegramMessage } from './integrations';
 import { FIRST_MESSAGE_ADDENDUM, MJIC_SYSTEM_PROMPT, SAMPLE_JACKET_IMAGES } from './mjic-prompt';
 import { mjicQuoteTool } from './sales-tools';
@@ -213,6 +215,11 @@ export async function handleInboundMessage(input: InboundInput): Promise<Inbound
     return { ...empty, handled: true };
   }
 
+  if (isSystemAutomationPaused()) {
+    await updateContact(contact.id, { next_followup_at: null });
+    return { ...empty, handled: true };
+  }
+
   // Payment proofs and complaints always go to a human; the customer still gets an immediate holding reply.
   let holding: string | null = null;
   let escalate = false;
@@ -270,13 +277,19 @@ export async function handleInboundMessage(input: InboundInput): Promise<Inbound
 
   // Special terms are the CEO's call: park the AI draft behind an Approve/Reject button and send only a holding line.
   if (!holding && !tenantBot && NEGOTIATION_PATTERN.test(text)) {
-    await createApproval({
+    const approval = await createApproval({
       kind: 'special-terms',
       summary: `${contact.name || contact.external_id} (${input.channel}) asked: "${text.slice(0, 300)}"\nAI draft: ${reply.slice(0, 400)}\nApprove = send the AI draft as is. Reject = you reply personally.`,
-      action: { type: 'send_reply', contactId: contact.id, channel: input.channel, externalId: input.externalId, text: reply },
+      action: { type: 'send_reply', contactId: contact.id, channel: input.channel, externalId: input.externalId, pageId: input.pageId, text: reply, quoted, followUp: false },
+      idempotencyKey: `sales-special:${createHash('sha256').update(`${input.channel}:${input.externalId}:${input.messageId || text}`).digest('hex')}`,
     });
     await updateContact(contact.id, { ai_paused: true });
-    reply = 'Noted po. Kino-confirm ko lang po sa aming boss ang request ninyo at babalikan namin kayo agad.';
+    await logMessage({ contactId: contact.id, channel: input.channel, direction: 'out', sender: 'ai', content: reply, status: 'draft' });
+    await updateContact(contact.id, { next_followup_at: null });
+    if (!approval.id || approval.error) {
+      console.error(JSON.stringify({ event: 'sales.approval.failed', contactId: contact.id, error_message: approval.error || 'Approval was not created' }));
+    }
+    return { handled: true, reply: null, sent: false, escalated: true, duplicate: false };
   }
 
   if (!tenantBot && (await isShadowMode())) {
@@ -288,30 +301,31 @@ export async function handleInboundMessage(input: InboundInput): Promise<Inbound
 
   const isFirstReply = (await getRecentMessages(contact.id, 30)).filter((message) => message.direction === 'out').length === 0;
   const images = !holding && !tenantBot ? await customerAssetUrls(text, isFirstReply) : [];
-  const sendResult = await sendChannelMessage(input.channel, input.externalId, reply, {
-    commentId: input.commentId,
-    pageId: input.pageId,
-    images,
+  const idempotencyKey = `sales-reply:${createHash('sha256')
+    .update(`${input.channel}:${input.externalId}:${input.messageId || text}`)
+    .digest('hex')}`;
+  const approval = await createApproval({
+    kind: holding ? 'sales-handoff-reply' : 'sales-reply',
+    summary: `${contact.name || contact.external_id} (${input.channel}) wrote: "${text.slice(0, 300)}"\nDraft reply: ${reply.slice(0, 600)}`,
+    action: {
+      type: 'send_reply',
+      contactId: contact.id,
+      channel: input.channel,
+      externalId: input.externalId,
+      pageId: input.pageId,
+      text: reply,
+      images,
+      quoted,
+      followUp: !escalate,
+    },
+    idempotencyKey,
   });
-
-  await logMessage({
-    contactId: contact.id,
-    channel: input.channel,
-    direction: 'out',
-    sender: 'ai',
-    content: reply,
-    status: sendResult.ok ? 'sent' : 'draft',
-  });
-  await updateContact(contact.id, {
-    last_outbound_at: new Date().toISOString(),
-    next_followup_at: escalate ? null : addHours(3),
-    ...(quoted && (contact.stage === 'new' || contact.stage === 'engaged' || reopened) ? { stage: 'quoted' } : {}),
-  });
-
-  if (!sendResult.ok) {
-    void notifyCeo([`<b>Reply NOT delivered — ${label}</b>`, `Reason: ${escapeTelegramHtml(sendResult.reason || 'unknown')}`, `Draft:\n${escapeTelegramHtml(reply.slice(0, 600))}`]);
+  await logMessage({ contactId: contact.id, channel: input.channel, direction: 'out', sender: 'ai', content: reply, status: 'draft' });
+  await updateContact(contact.id, { next_followup_at: null });
+  if (!approval.id || approval.error) {
+    console.error(JSON.stringify({ event: 'sales.approval.failed', contactId: contact.id, error_message: approval.error || 'Approval was not created' }));
   }
-  return { handled: true, reply, sent: sendResult.ok, escalated: escalate, duplicate: false };
+  return { handled: true, reply: null, sent: false, escalated: escalate, duplicate: false };
 }
 
 export async function generateFollowUp(contact: CrmContact, attempt: number) {

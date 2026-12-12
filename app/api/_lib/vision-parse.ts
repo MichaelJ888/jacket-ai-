@@ -1,4 +1,5 @@
 import { generateText } from 'ai';
+import { z } from 'zod';
 
 import { withModelFallback } from './llm-pool.ts';
 import { findOrdersByRef, resolveStageInput } from './client-pulse.ts';
@@ -24,6 +25,21 @@ export type VisionParseResult = {
   summary: string;
   error: string | null;
 };
+
+const parsedClientSchema = z.object({
+  clientName: z.string().trim().min(2).max(120),
+  projectName: z.string().trim().max(200).nullable().optional(),
+  stage: z.string().trim().max(80).nullable().optional(),
+  stageRaw: z.string().trim().max(120).nullable().optional(),
+  totalAmount: z.number().finite().nonnegative().nullable().optional(),
+  quantity: z.number().int().positive().nullable().optional(),
+  note: z.string().trim().max(300).nullable().optional(),
+}).strict();
+
+const visionResponseSchema = z.object({
+  clients: z.array(parsedClientSchema).max(100),
+  summary: z.string().max(1000),
+}).strict();
 
 const PARSE_PROMPT = `You are reading a screenshot of a chat (Viber/Messenger/SMS) or a handwritten/typed client list for a Philippine garment/uniform business (MJIC).
 
@@ -60,19 +76,19 @@ export async function parseClientScreenshot(image: { data: Uint8Array; mediaType
       }),
     );
     const text = result.text.trim().replace(/^```(?:json)?\n?/, '').replace(/\n?```$/, '');
-    const parsed = JSON.parse(text) as { clients?: Array<Record<string, unknown>>; summary?: string };
-    const clients: ParsedClientUpdate[] = (parsed.clients || [])
+    const parsed = visionResponseSchema.parse(JSON.parse(text));
+    const clients: ParsedClientUpdate[] = parsed.clients
       .map((c) => ({
-        clientName: String(c.clientName || '').trim(),
-        projectName: c.projectName ? String(c.projectName).trim() : null,
-        stage: c.stage ? resolveStageInput(String(c.stage)) : null,
-        stageRaw: c.stageRaw ? String(c.stageRaw).trim() : null,
-        totalAmount: typeof c.totalAmount === 'number' && c.totalAmount > 0 ? c.totalAmount : null,
-        quantity: typeof c.quantity === 'number' && c.quantity > 0 ? Math.round(c.quantity) : null,
-        note: c.note ? String(c.note).trim().slice(0, 300) : null,
+        clientName: c.clientName,
+        projectName: c.projectName || null,
+        stage: c.stage ? resolveStageInput(c.stage) : null,
+        stageRaw: c.stageRaw || null,
+        totalAmount: c.totalAmount && c.totalAmount > 0 ? c.totalAmount : null,
+        quantity: c.quantity ? Math.round(c.quantity) : null,
+        note: c.note || null,
       }))
       .filter((c) => c.clientName.length >= 2);
-    return { clients, summary: String(parsed.summary || ''), error: null };
+    return { clients, summary: parsed.summary, error: null };
   } catch (error) {
     return { clients: [], summary: '', error: error instanceof Error ? error.message : 'Vision parse failed' };
   }

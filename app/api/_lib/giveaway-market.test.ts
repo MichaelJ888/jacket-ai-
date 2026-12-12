@@ -35,11 +35,12 @@ test('unit price is median x 1.20, rounded up to the whole peso', () => {
 });
 
 test('parses the grounded model reply and ignores text around the JSON', () => {
-  const reply = parseMarketReply('Here you go: {"category":"mug","confidence":0.9,"observations":[{"price_php":95,"source":"a"},{"price_php":"110","source":"b"},{"source":"c"}]} thanks');
+  const reply = parseMarketReply('Here you go: {"category":"mug","confidence":0.9,"observations":[{"price_php":95,"source":"a"},{"price_php":110,"source":"b"},{"price_php":120,"source":"c"}]} thanks');
   assert.ok(reply);
   assert.equal(reply.category, 'mug');
   assert.equal(reply.confidence, 0.9);
-  assert.deepEqual(reply.prices, [95, 110]);
+  assert.deepEqual(reply.prices, [95, 110, 120]);
+  assert.equal(parseMarketReply('{"category":"mug","confidence":0.9,"observations":[{"price_php":"110","source":"b"}]}'), null);
   assert.equal(parseMarketReply('no json here'), null);
   assert.equal(parseMarketReply('{not json}'), null);
 });

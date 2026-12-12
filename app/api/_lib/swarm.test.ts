@@ -22,7 +22,7 @@ function fakeRunner(opts: { failFirstSkeptic?: boolean; subtasks?: number } = {}
 }
 
 test('parsers', () => {
-  assert.deepEqual(parseSubtasks('x ["a","b","a"] y', 10), ['a', 'b']);
+  assert.deepEqual(parseSubtasks('x ["one thing","two thing","one thing"] y', 10), ['one thing', 'two thing']);
   assert.deepEqual(parseSubtasks('- one thing\n- two thing', 1), ['one thing']);
   assert.equal(parseVerdict('VERDICT: FAIL - bad').ok, false);
   assert.equal(parseVerdict('VERDICT: PASS').ok, true);

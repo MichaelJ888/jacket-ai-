@@ -1,3 +1,5 @@
+import { z } from 'zod';
+
 // Dynamic-workflow swarm engine (clone of Claude "dynamic workflows"): the PLAN LIVES IN CODE, not in a model context.
 //   lead splits goal -> workers fan out (clean context each, bounded concurrency) -> skeptic verifies each result
 //   -> failed items get one revision -> merger assembles the final report.
@@ -9,6 +11,7 @@ export const DEFAULT_MAX_AGENTS = 24;
 export const CEO_SWARM_MAX_AGENTS = 100;
 export const DEFAULT_CONCURRENCY = 16;
 const RESULT_CAP = 4000;
+const subtasksSchema = z.array(z.string().trim().min(4).max(1000)).max(HARD_MAX_AGENTS);
 
 export type AgentRole = 'lead' | 'worker' | 'skeptic' | 'merger';
 export type AgentCall = { role: AgentRole; prompt: string; tier: 'cheap' | 'strong' };
@@ -55,22 +58,26 @@ export function clampAgents(requested?: number, max = HARD_MAX_AGENTS) {
 export function parseSubtasks(raw: string, limit: number): string[] {
   const start = raw.indexOf('[');
   const end = raw.lastIndexOf(']');
-  let items: unknown[] = [];
+  let items: string[] = [];
   if (start !== -1 && end > start) {
     try {
       const parsed = JSON.parse(raw.slice(start, end + 1));
-      if (Array.isArray(parsed)) items = parsed;
+      const validation = subtasksSchema.safeParse(parsed);
+      if (validation.success) items = validation.data;
+      else return [];
     } catch {
       items = [];
     }
   }
   if (!items.length) {
-    items = raw.split('\n').map((l) => l.replace(/^\s*(?:[-*]|\d+[.)])\s*/, '').trim()).filter((l) => l.length > 3);
+    items = raw.split('\n')
+      .map((line) => line.replace(/^\s*(?:[-*]|\d+[.)])\s*/, '').trim())
+      .filter((line) => z.string().trim().min(4).max(1000).safeParse(line).success);
   }
   const seen = new Set<string>();
   const out: string[] = [];
   for (const item of items) {
-    const text = (typeof item === 'string' ? item : JSON.stringify(item)).trim();
+    const text = item.trim();
     const key = text.toLowerCase();
     if (!text || seen.has(key)) continue;
     seen.add(key);

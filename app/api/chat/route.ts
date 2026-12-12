@@ -1,4 +1,5 @@
 import { createAnthropic } from '@ai-sdk/anthropic';
+import { z } from 'zod';
 import { rateLimitResponse } from '../_lib/rate-limit';
 import { isStepCount, streamText } from 'ai';
 import { markFailure, pickModel } from '../_lib/llm-pool';
@@ -7,6 +8,7 @@ import { shouldUseQuoteModel } from '../_lib/chat-model-router';
 import { escapeTelegramHtml, recordChatMessage, sendTelegramMessage } from '../_lib/integrations';
 import { FIRST_MESSAGE_ADDENDUM, MJIC_SYSTEM_PROMPT } from '../_lib/mjic-prompt';
 import { mjicQuoteTool } from '../_lib/sales-tools';
+import { isSystemAutomationPaused } from '../_lib/automation-control';
 
 const anthropic = createAnthropic({
   apiKey: process.env.ANTHROPIC_API_KEY || '',
@@ -14,16 +16,26 @@ const anthropic = createAnthropic({
 
 export const maxDuration = 30;
 
+const chatRequestSchema = z.object({
+  messages: z.array(z.unknown()).min(1).max(50),
+  conversationId: z.string().trim().min(1).max(100).optional(),
+}).passthrough();
+
 export async function POST(req: Request) {
   const limited = await rateLimitResponse(req, 'chat', 20, 60);
   if (limited) return limited;
+  if (isSystemAutomationPaused()) {
+    return Response.json({ error: 'System automation is paused' }, { status: 503 });
+  }
   try {
-    const body = await req.json();
-    const messages = sanitizeChatMessages(body.messages);
+    const body: unknown = await req.json();
+    const parsedBody = chatRequestSchema.safeParse(body);
+    if (!parsedBody.success) return Response.json({ error: 'Invalid chat request' }, { status: 400 });
+    const messages = sanitizeChatMessages(parsedBody.data.messages);
     if (!messages.length || messages[messages.length - 1].role !== 'user') {
       return Response.json({ error: 'A user message is required.' }, { status: 400 });
     }
-    const conversationId = typeof body.conversationId === 'string' ? body.conversationId : crypto.randomUUID();
+    const conversationId = parsedBody.data.conversationId || crypto.randomUUID();
     const useQuoteModel = shouldUseQuoteModel(messages);
 
     if (useQuoteModel && !process.env.ANTHROPIC_API_KEY) {

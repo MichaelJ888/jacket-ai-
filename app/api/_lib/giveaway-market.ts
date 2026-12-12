@@ -1,6 +1,7 @@
 // Server-only: market median pricing for photo-matched giveaway items and signed quote tokens.
 // Uses node:crypto, so it must never be imported from client code.
 import { createHmac, timingSafeEqual } from 'node:crypto';
+import { z } from 'zod';
 import type { GiveawayCatalogCategory } from './giveaway-quote.ts';
 import { MARKET_MIN_QUANTITY, MAX_GIVEAWAY_QUANTITY } from './giveaway-quote.ts';
 import { GIVEAWAY_VISION_MIN_CONFIDENCE, type GiveawayVerdict } from './giveaway-vision.ts';
@@ -38,24 +39,30 @@ export function buildMarketPricePrompt(catalog: GiveawayCatalogCategory[]): stri
 }
 
 export type MarketReply = { category: string | null; confidence: number; prices: number[] };
+const marketReplySchema = z.object({
+  category: z.string().trim().min(1).max(80),
+  confidence: z.number().finite().min(0).max(1),
+  observations: z.array(z.object({
+    price_php: z.number().finite().positive().max(MAX_PLAUSIBLE_PHP),
+    source: z.string().trim().min(1).max(200),
+  }).strict()).max(30),
+}).strict();
 
 export function parseMarketReply(text: string): MarketReply | null {
   const json = text.match(/\{[\s\S]*\}/)?.[0];
   if (!json) return null;
-  let parsed: Record<string, unknown>;
+  let parsed: unknown;
   try {
     parsed = JSON.parse(json);
   } catch {
     return null;
   }
-  const observations = Array.isArray(parsed.observations) ? parsed.observations : [];
-  const prices = observations
-    .map((o) => Number((o as { price_php?: unknown } | null)?.price_php))
-    .filter((p) => Number.isFinite(p));
+  const validation = marketReplySchema.safeParse(parsed);
+  if (!validation.success) return null;
   return {
-    category: typeof parsed.category === 'string' ? parsed.category : null,
-    confidence: Number(parsed.confidence),
-    prices,
+    category: validation.data.category === 'none' ? null : validation.data.category,
+    confidence: validation.data.confidence,
+    prices: validation.data.observations.map((observation) => observation.price_php),
   };
 }
 

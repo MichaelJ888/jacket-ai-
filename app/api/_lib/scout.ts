@@ -1,4 +1,5 @@
 import { generateText } from 'ai';
+import { z } from 'zod';
 import { getSupabaseAdmin } from './integrations';
 import { withModelFallback } from './llm-pool';
 
@@ -19,6 +20,12 @@ export const SCOUT_NEEDS = [
 ];
 
 type Idea = { idea: string; mjic_application: string; effort: string };
+const ideaSchema = z.object({
+  idea: z.string().trim().min(1).max(400),
+  mjic_application: z.string().trim().min(1).max(600),
+  effort: z.enum(['low', 'medium', 'high']),
+}).strict();
+const ideasSchema = z.array(ideaSchema).max(3);
 
 // Reads the repo README and asks the LLM for up to 3 transferable IDEAS (not code) for MJIC. Stored as proposals only.
 async function extractIdeas(repoUrl: string, license: string, purpose: string, headers: Record<string, string>): Promise<Idea[]> {
@@ -39,12 +46,14 @@ async function extractIdeas(repoUrl: string, license: string, purpose: string, h
   );
   const match = result.text.match(/\[[\s\S]*\]/);
   if (!match) return [];
-  let ideas: Idea[] = [];
-  try { ideas = JSON.parse(match[0]); } catch { return []; }
+  let parsed: unknown;
+  try { parsed = JSON.parse(match[0]); } catch { return []; }
+  const validation = ideasSchema.safeParse(parsed);
+  if (!validation.success) return [];
+  const ideas: Idea[] = validation.data;
   const saved: Idea[] = [];
   for (const item of ideas.slice(0, 3)) {
-    if (!item?.idea) continue;
-    const { error } = await supabase.from('repo_ideas').insert({ repo_url: repoUrl, license, idea: String(item.idea).slice(0, 400), mjic_application: String(item.mjic_application || '').slice(0, 600), effort: String(item.effort || '').slice(0, 10) });
+    const { error } = await supabase.from('repo_ideas').insert({ repo_url: repoUrl, license, idea: item.idea, mjic_application: item.mjic_application, effort: item.effort });
     if (!error) saved.push({ idea: String(item.idea), mjic_application: String(item.mjic_application || ''), effort: String(item.effort || '') });
   }
   if (saved.length) await supabase.from('agent_memory_events').insert({ scope: 'note', summary: `Scout ideas from ${repoUrl} (${license}): ${ideas.slice(0, 3).map((i) => i.idea).join(' | ')}`.slice(0, 900), location: 'repo_ideas' });

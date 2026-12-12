@@ -7,6 +7,7 @@ import { escapeTelegramHtml, recordLead, reportCriticalError, sendTelegramMessag
 import { parseLeadgenFieldData } from '../../_lib/meta-lead-logic.ts';
 import { getPageToken } from '../../_lib/meta-pages';
 import { handleInboundMessage } from '../../_lib/sales-closer';
+import { isSystemAutomationPaused } from '../../_lib/automation-control';
 
 export const maxDuration = 60;
 
@@ -168,7 +169,7 @@ function collectJobs(payload: Payload) {
         const from = value.from;
         jobs.push(async () => {
           const result = await handleInboundMessage({ channel: 'facebook', pageId: entry.id, externalId: from.id!, name: from.name, text, messageId: `comment:${commentId}`, commentId });
-          if (result.handled && !result.duplicate) await replyToComment('facebook', commentId, publicCommentText(result, 'Salamat po sa inyong comment! Na-message na po namin kayo para sa details at quotation.'), entry.id);
+          if (!isSystemAutomationPaused() && result.sent && result.handled && !result.duplicate) await replyToComment('facebook', commentId, publicCommentText(result, 'Salamat po sa inyong comment! Na-message na po namin kayo para sa details at quotation.'), entry.id);
         });
       }
 
@@ -179,7 +180,7 @@ function collectJobs(payload: Payload) {
         const from = value.from;
         jobs.push(async () => {
           const result = await handleInboundMessage({ channel: 'instagram', pageId: entry.id, externalId: from.id!, name: from.username, text, messageId: `comment:${commentId}`, commentId });
-          if (result.handled && !result.duplicate) await replyToComment('instagram', commentId, publicCommentText(result, 'Salamat po! Na-DM na po namin kayo para sa details at quotation.'), entry.id);
+          if (!isSystemAutomationPaused() && result.sent && result.handled && !result.duplicate) await replyToComment('instagram', commentId, publicCommentText(result, 'Salamat po! Na-DM na po namin kayo para sa details at quotation.'), entry.id);
         });
       }
     }

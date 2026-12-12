@@ -1,4 +1,5 @@
 import { NextResponse } from 'next/server';
+import { z } from 'zod';
 import { saveFormalQuote, listQuotesByClientToken, isFormalToken } from '../_lib/formal-quote-store.ts';
 import { getSupabaseAdmin } from '../_lib/integrations';
 import { rateLimitResponse } from '../_lib/rate-limit';
@@ -8,22 +9,25 @@ import { queueQuoteEmail } from '../_lib/quote-dispatch.ts';
 import { FABRIC_SPECS, fabricsByWaterResistance, fabricsByBreathability, recommendFabricsForUse } from '../_lib/fabric-specs';
 
 export const dynamic = 'force-dynamic';
+const publicQuoteBodySchema = z.record(z.string(), z.unknown());
 
 // Public unified quotation: prices from the official pricelist only, saves a numbered formal quote.
 export async function POST(req: Request) {
   const limited = await rateLimitResponse(req, 'public-quote', 10, 60);
   if (limited) return limited;
 
-  let body: Record<string, unknown>;
+  let rawBody: unknown;
   try {
-    body = await req.json();
+    rawBody = await req.json();
   } catch {
     return NextResponse.json({ error: 'Invalid JSON body' }, { status: 400 });
   }
+  const parsedBody = publicQuoteBodySchema.safeParse(rawBody);
+  if (!parsedBody.success) return NextResponse.json({ error: 'Quote request must be a JSON object' }, { status: 400 });
 
   let result: ReturnType<typeof buildPublicQuote>;
   try {
-    result = buildPublicQuote(body, await loadPricelist());
+    result = buildPublicQuote(parsedBody.data, await loadPricelist());
   } catch (error) {
     if (error instanceof PublicQuoteError) return NextResponse.json({ error: error.message }, { status: 400 });
     return NextResponse.json({ error: 'Invalid quote input' }, { status: 400 });

@@ -1,5 +1,6 @@
 import { NextResponse } from 'next/server';
-import { isCronAuthorized } from '../../_lib/auth';
+import { isAdminAuthorized } from '../../_lib/auth';
+import { isSystemAutomationPaused } from '../../_lib/automation-control';
 import { sendTelegramMessage, escapeTelegramHtml } from '../../_lib/integrations';
 import { generateCommercialAd, getNextCategory, type CommercialAdConfig } from '../../_lib/mjic-commercial-engine';
 import { selectNextImage, recordImageUsage } from '../../_lib/image-rotation';
@@ -8,6 +9,7 @@ import { uploadFacebookVideo, fetchVideoBytes } from '../../_lib/meta-video-ads'
 import { getPageToken } from '../../_lib/meta-pages';
 import { GRAPH } from '../../_lib/meta-graph';
 import { toAbsoluteMediaUrl } from '../../_lib/meta-media-rules';
+import { z } from 'zod';
 
 export const dynamic = 'force-dynamic';
 export const maxDuration = 300; // 5 minutes for Replicate video generation + Facebook upload
@@ -27,19 +29,16 @@ type TestResult = {
 };
 
 export async function GET(request: Request) {
-  // Check authorization: either standard cron auth or ?key= query param
   const url = new URL(request.url);
-  const queryKey = url.searchParams.get('key');
   const mediaParam = url.searchParams.get('media') || 'image';
-  const media = mediaParam === 'video' ? 'video' : 'image';
-  
-  const isQueryAuthorized = queryKey && (
-    queryKey === process.env.CRON_SECRET ||
-    queryKey === process.env.ADMIN_TOKEN
-  );
-
-  if (!isCronAuthorized(request) && !isQueryAuthorized) {
+  const parsedMedia = z.enum(['image', 'video']).safeParse(mediaParam);
+  if (!parsedMedia.success) return NextResponse.json({ error: 'media must be image or video' }, { status: 400 });
+  const media = parsedMedia.data;
+  if (!isAdminAuthorized(request)) {
     return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+  }
+  if (isSystemAutomationPaused()) {
+    return NextResponse.json({ error: 'System automation is paused' }, { status: 423 });
   }
 
   const result: TestResult = {

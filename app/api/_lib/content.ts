@@ -1,5 +1,6 @@
 import { createGoogleGenerativeAI } from '@ai-sdk/google';
 import { experimental_startVideo, generateText } from 'ai';
+import { z } from 'zod';
 
 import { publicBaseUrl } from './channels';
 import { AI_GATEWAY_BILLING_MESSAGE, isAiGatewayBillingFailure, logAiGatewayBilling } from './ai-gateway';
@@ -13,6 +14,8 @@ import {
   getSupabaseAdmin,
   sendTelegramMessage,
 } from './integrations';
+import { createApproval, notifyApproval } from './ceo-control';
+import { isSystemAutomationPaused } from './automation-control';
 import { getPageToken } from './meta-pages';
 import { checkMetaPublishing, metaPublishFailure, type MetaPlatform } from './meta-publishing';
 import { recordMetaPublishingHealth } from './meta-publishing-alerts';
@@ -52,7 +55,10 @@ type CalendarRow = {
   scheduled_at: string;
   status: string;
   attempts: number;
+  approval_id: string | null;
 };
+
+type ContentApprovalRow = Pick<CalendarRow, 'id' | 'platform' | 'scheduled_at' | 'caption'>;
 
 type IdeaPost = { theme: string; caption: string; hashtags: string[]; video: boolean; videoPrompt: string };
 
@@ -159,7 +165,7 @@ export async function planContent(days = 7) {
             video_prompt: null,
             media_url: imageUrl,
             scheduled_at: scheduledAt,
-            status: 'READY',
+            status: 'AWAITING_APPROVAL',
           });
         }
       }
@@ -167,8 +173,33 @@ export async function planContent(days = 7) {
   }
 
   if (!rows.length) return { created: 0, error: null };
-  const { error } = await supabase.from('content_calendar').insert(rows);
-  return { created: error ? 0 : rows.length, error: error?.message || null };
+  const { data: inserted, error } = await supabase
+    .from('content_calendar')
+    .insert(rows)
+    .select('id, platform, scheduled_at, caption, status, approval_id');
+  if (error || !inserted) return { created: 0, error: error?.message || 'Content calendar insert returned no rows' };
+
+  const approvalGroups = new Map<string, typeof inserted>();
+  for (const row of inserted) {
+    if (row.status !== 'AWAITING_APPROVAL') continue;
+    const group = approvalGroups.get(row.scheduled_at) || [];
+    group.push(row);
+    approvalGroups.set(row.scheduled_at, group);
+  }
+  for (const group of approvalGroups.values()) {
+    try {
+      await requestContentApproval(
+        supabase,
+        group,
+        `content-slot:${group.map((row) => row.id).sort().join(':')}`,
+      );
+    } catch (approvalError) {
+      const errorMessage = approvalError instanceof Error ? approvalError.message : String(approvalError);
+      console.error(JSON.stringify({ event: 'content.approval.failed', error_message: errorMessage }));
+      return { created: inserted.length, error: `Content was queued but approval setup failed: ${errorMessage}` };
+    }
+  }
+  return { created: inserted.length, error: null, pendingApproval: approvalGroups.size };
 }
 
 // DISABLED: Fallback to bucket videos is prohibited. All video slots must trigger live Replicate generation.
@@ -251,9 +282,6 @@ async function advanceVideos(origin: string) {
     if (!approvalId) {
       await supabase.from('content_calendar').update({ status: 'AWAITING_APPROVAL' }).in('id', ids).eq('status', 'AWAITING_VIDEO');
       continue;
-    }
-    if (process.env.CONTENT_AUTO_APPROVE === '1') {
-      await supabase.from('media_ad_approvals').update({ status: 'APPROVED', decided_at: new Date().toISOString() }).eq('id', approvalId).eq('status', 'PENDING_APPROVAL');
     }
     const approval = await supabase.from('media_ad_approvals').select('status').eq('id', approvalId).maybeSingle();
     if (approval.data?.status === 'APPROVED') await supabase.from('content_calendar').update({ status: 'READY' }).in('id', ids);
@@ -449,7 +477,124 @@ async function publishTiktok(row: CalendarRow, mediaUrl: string | null) {
   return { id: body.data?.publish_id || '', url: null as string | null };
 }
 
-type PublishSummary = { published: number; failed: number; needsCredentials: string[]; credentialIssues: Record<string, string> };
+type PublishSummary = { published: number; failed: number; needsCredentials: string[]; credentialIssues: Record<string, string>; pendingApproval?: number };
+
+async function requestContentApproval(
+  supabase: NonNullable<ReturnType<typeof getSupabaseAdmin>>,
+  rows: ContentApprovalRow[],
+  idempotencyKey: string,
+): Promise<void> {
+  const rowIds = [...new Set(rows.map((row) => row.id))];
+  if (!rowIds.length || rowIds.length > 10) throw new Error('Invalid content approval row set');
+  const platforms = [...new Set(rows.map((row) => row.platform))].join(' + ');
+  const scheduledAt = rows[0].scheduled_at;
+  const summary = `${platforms} post(s) scheduled for ${scheduledAt} UTC. Approve to publish at the scheduled time. Caption: ${rows[0].caption.slice(0, 300)}`;
+  const approval = await createApproval({
+    kind: 'content-publish',
+    summary,
+    action: { type: 'publish_content_rows', rowIds },
+    idempotencyKey,
+    notify: false,
+  });
+  if (!approval.id) throw new Error(approval.error || 'Could not create content approval');
+
+  const { error: linkError } = await supabase
+    .from('content_calendar')
+    .update({ status: 'AWAITING_APPROVAL', approval_id: approval.id })
+    .in('id', rowIds)
+    .in('status', ['READY', 'AWAITING_APPROVAL'])
+    .is('approval_id', null);
+  if (linkError) throw new Error(`Could not link content approval: ${linkError.message}`);
+
+  const { data: linked, error: lookupError } = await supabase
+    .from('content_calendar')
+    .select('id, approval_id, status')
+    .in('id', rowIds);
+  if (lookupError || !linked || linked.length !== rowIds.length || linked.some((row) => row.approval_id !== approval.id)) {
+    throw new Error(lookupError?.message || 'Approval was not linked to every content row');
+  }
+
+  if (approval.status === 'APPROVED' || approval.status === 'REJECTED') {
+    const { error } = await supabase
+      .from('content_calendar')
+      .update({ status: approval.status === 'APPROVED' ? 'READY' : 'SKIPPED' })
+      .in('id', rowIds)
+      .eq('approval_id', approval.id)
+      .eq('status', 'AWAITING_APPROVAL');
+    if (error) throw new Error(`Could not apply saved content approval: ${error.message}`);
+    return;
+  }
+
+  if (approval.status !== 'PENDING' || !(await notifyApproval(approval.id))) {
+    throw new Error('Content is safely held for approval, but Telegram notification failed');
+  }
+}
+
+async function reconcileContentApprovals(supabase: NonNullable<ReturnType<typeof getSupabaseAdmin>>): Promise<void> {
+  const { data: rows, error } = await supabase
+    .from('content_calendar')
+    .select('id, platform, scheduled_at, caption, approval_id')
+    .eq('status', 'AWAITING_APPROVAL')
+    .limit(500);
+  if (error) throw new Error(`Could not inspect pending content approvals: ${error.message}`);
+
+  const unlinked = new Map<string, ContentApprovalRow[]>();
+  const linked = new Map<string, string[]>();
+  for (const row of rows || []) {
+    if (row.approval_id) {
+      const rowIds = linked.get(row.approval_id) || [];
+      rowIds.push(row.id);
+      linked.set(row.approval_id, rowIds);
+      continue;
+    }
+    const group = unlinked.get(row.scheduled_at) || [];
+    group.push(row);
+    unlinked.set(row.scheduled_at, group);
+  }
+
+  for (const [scheduledAt, group] of unlinked) {
+    for (let offset = 0; offset < group.length; offset += 10) {
+      const batch = group.slice(offset, offset + 10);
+      const key = `content-slot:${batch.map((row) => row.id).sort().join(':')}`;
+      await requestContentApproval(supabase, batch, key);
+    }
+    console.warn(JSON.stringify({
+      event: 'content.approval.recovered_unlinked_rows',
+      scheduledAt,
+      rowCount: group.length,
+    }));
+  }
+
+  for (const [approvalId, rowIds] of linked) {
+    const { data: approval, error: approvalError } = await supabase
+      .from('approvals')
+      .select('status')
+      .eq('id', approvalId)
+      .maybeSingle();
+    if (approvalError) throw new Error(`Could not inspect approval ${approvalId}: ${approvalError.message}`);
+    if (!approval) throw new Error(`Pending content row references missing approval ${approvalId}`);
+    const status = approval?.status === 'APPROVED' ? 'READY'
+      : approval?.status === 'REJECTED' || approval?.status === 'EXPIRED' ? 'SKIPPED'
+        : null;
+    if (!status && approval.status !== 'PENDING') {
+      throw new Error(`Approval ${approvalId} has unsupported status ${approval.status}`);
+    }
+    if (!status) {
+      if (!(await notifyApproval(approvalId))) {
+        throw new Error(`Could not notify the CEO about pending approval ${approvalId}`);
+      }
+      continue;
+    }
+
+    const { error: updateError } = await supabase
+      .from('content_calendar')
+      .update({ status, error: status === 'SKIPPED' ? 'approval declined or expired' : null })
+      .in('id', rowIds)
+      .eq('approval_id', approvalId)
+      .eq('status', 'AWAITING_APPROVAL');
+    if (updateError) throw new Error(`Could not reconcile approval ${approvalId}: ${updateError.message}`);
+  }
+}
 
 // Successful posts per platform in the rolling 24h window. Returns null when the count cannot be read, so callers fail closed.
 // Keyed by page:platform (see quotaKey) so MJIC and CGVenezuela each get their own anti-ban cap.
@@ -468,7 +613,49 @@ async function publishedLast24hByPlatform(supabase: NonNullable<ReturnType<typeo
 }
 
 // Claims one READY row and publishes it. Shared by the slot publisher and approved studio posts.
-async function publishCalendarRow(supabase: NonNullable<ReturnType<typeof getSupabaseAdmin>>, row: CalendarRow, validateMeta: ReturnType<typeof createMetaPublishingPreflight>, summary: PublishSummary) {
+async function publishCalendarRow(
+  supabase: NonNullable<ReturnType<typeof getSupabaseAdmin>>,
+  row: CalendarRow,
+  validateMeta: ReturnType<typeof createMetaPublishingPreflight>,
+  summary: PublishSummary,
+  approvedByHuman = false,
+) {
+  if (isSystemAutomationPaused()) throw new Error('System automation is paused');
+
+  if (!approvedByHuman) {
+    if (!row.approval_id) {
+      try {
+        await requestContentApproval(supabase, [row], `content-row:${row.id}`);
+        summary.pendingApproval = (summary.pendingApproval || 0) + 1;
+      } catch (error) {
+        const errorMessage = error instanceof Error ? error.message : String(error);
+        console.error(JSON.stringify({ event: 'content.approval.failed', rowId: row.id, error_message: errorMessage }));
+        summary.failed += 1;
+      }
+      return;
+    }
+
+    const { data: approval, error } = await supabase
+      .from('approvals')
+      .select('status')
+      .eq('id', row.approval_id)
+      .maybeSingle();
+    if (error) {
+      console.error(JSON.stringify({ event: 'content.approval.lookup_failed', rowId: row.id, error_message: error.message }));
+      summary.failed += 1;
+      return;
+    }
+    if (approval?.status !== 'APPROVED') {
+      await supabase
+        .from('content_calendar')
+        .update({ status: 'AWAITING_APPROVAL' })
+        .eq('id', row.id)
+        .eq('status', 'READY');
+      summary.pendingApproval = (summary.pendingApproval || 0) + 1;
+      return;
+    }
+  }
+
   // Atomic claim: overlapping publisher runs (slot crons + */45 job) must not post the same row twice.
   const { data: claimed, error: claimError } = await supabase.from('content_calendar').update({ attempts: row.attempts + 1 }).eq('id', row.id).eq('status', 'READY').eq('attempts', row.attempts).select('id');
   if (claimError) {
@@ -478,6 +665,7 @@ async function publishCalendarRow(supabase: NonNullable<ReturnType<typeof getSup
   }
   if (!claimed?.length) return;
   try {
+    if (isSystemAutomationPaused()) throw new Error('System automation is paused');
     // Infer category from caption keywords for dynamic image rotation
     let category: 'varsity-jackets' | 'corporate-uniforms' | 'school-uniforms' | 'custom-bags' | 'corporate-giveaways' | 'safety-jackets' = 'corporate-uniforms';
     const captionLower = row.caption.toLowerCase();
@@ -541,14 +729,15 @@ async function studioCaption(imageUrl: string): Promise<string> {
     }],
     abortSignal: AbortSignal.timeout(40000),
   });
-  const caption = result.text.trim().slice(0, 600);
-  if (caption.length < 10) throw new Error('Caption generation returned no usable text');
-  return caption;
+  const caption = z.string().trim().min(10).max(600).safeParse(result.text);
+  if (!caption.success) throw new Error('Caption generation returned no usable text');
+  return caption.data;
 }
 
 // Approved studio image -> Facebook Page and Instagram, published now rather than at the next slot.
 // Missing Meta credentials park the row as NEEDS_CREDENTIALS, so the existing requeue logic picks it up later.
 export async function publishApprovedStudioImage(imageUrl: string) {
+  if (isSystemAutomationPaused()) throw new Error('System automation is paused');
   const supabase = getSupabaseAdmin();
   if (!supabase) throw new Error('Supabase is not configured');
   const caption = await studioCaption(imageUrl);
@@ -573,13 +762,15 @@ export async function publishApprovedStudioImage(imageUrl: string) {
   const used = await publishedLast24hByPlatform(supabase);
   if (!used) throw new Error('Could not count recent posts; studio post queued but not published');
   const due = selectWithinQuota(data as CalendarRow[], used, maxPostsPerDay(process.env.CONTENT_MAX_POSTS_PER_DAY), quotaKey);
-  for (const row of due) await publishCalendarRow(supabase, row, validateMeta, summary);
+  for (const row of due) await publishCalendarRow(supabase, row, validateMeta, summary, true);
   return summary;
 }
 
 export async function runContentPipeline(origin: string, validateMeta = createMetaPublishingPreflight()) {
+  if (isSystemAutomationPaused()) return { error: 'System automation is paused' };
   const supabase = getSupabaseAdmin();
   if (!supabase) return { error: 'Supabase is not configured' };
+  await reconcileContentApprovals(supabase);
 
   // A slot that was missed by more than a day is dropped instead of flooding the page when posting resumes.
   await supabase.from('content_calendar').update({ status: 'SKIPPED', error: 'missed slot' }).in('status', ['READY', 'NEEDS_CREDENTIALS']).lt('scheduled_at', new Date(Date.now() - MISSED_SLOT_MS).toISOString());

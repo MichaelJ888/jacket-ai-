@@ -6,6 +6,7 @@
  */
 
 import { fetchWithRetry } from './integrations.ts';
+import { z } from 'zod';
 
 export type ProductCategory =
   | 'varsity-jackets'
@@ -161,8 +162,12 @@ Your response MUST be only the caption text, no metadata.`;
       throw new Error(`OpenRouter returned ${response.status}: ${await response.text()}`);
     }
 
-    const data = await response.json() as { choices?: Array<{ message?: { content?: string } }> };
-    const text = data.choices?.[0]?.message?.content || '';
+    const data = z.object({
+      choices: z.array(z.object({
+        message: z.object({ content: z.string().optional() }).optional(),
+      })).optional(),
+    }).passthrough().parse(await response.json());
+    const text = z.string().trim().min(20).max(1200).parse(data.choices?.[0]?.message?.content || '');
 
     return {
       caption: `${text}\n\n${TRUST_BLOCK}`,
