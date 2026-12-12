@@ -127,6 +127,7 @@ export async function GET(request: Request) {
     } else {
       // VIDEO PATH: Generate video via Replicate and publish to Facebook
       
+      // REPLICATE TOKEN RESOLUTION: try both env vars; both are valid names
       const replicateToken = process.env.REPLICATE_API_TOKEN || process.env.REPLICATE_API_KEY;
       const fbPageId = '358075757386300';
       
@@ -137,10 +138,13 @@ export async function GET(request: Request) {
         fbPageToken = process.env.META_PAGE_ACCESS_TOKEN;
       }
 
+      // Detailed diagnostic errors for troubleshooting 503 responses
       if (!replicateToken) {
-        throw new Error('REPLICATE_API_TOKEN or REPLICATE_API_KEY not configured');
+        result.errors?.push('REPLICATE_API_TOKEN and REPLICATE_API_KEY both missing or empty');
+        throw new Error('Replicate token not configured (checked REPLICATE_API_TOKEN and REPLICATE_API_KEY)');
       }
       if (!fbPageToken) {
+        result.errors?.push(`Facebook Page ${fbPageId} token not configured`);
         throw new Error(`Facebook Page ${fbPageId} token not configured`);
       }
 
